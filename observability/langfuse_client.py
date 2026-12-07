@@ -32,7 +32,7 @@ def init_langfuse() -> Langfuse | None:
 
     try:
         #使用SDK自带的客户端管理机制
-        _client = get_client(public_key=LANGFUSE_PUBLIC_KEY)
+        _client = get_client()
         _initialized = True
         log.info("Langfuse Client初始化成功")
         return _client

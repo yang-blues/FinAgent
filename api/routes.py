@@ -1,5 +1,5 @@
 import json
-
+from observability.langfuse_callback import create_langfuse_handler
 from fastapi import APIRouter, Request, HTTPException
 from langgraph.types import Command
 from starlette.responses import StreamingResponse
@@ -16,7 +16,7 @@ async def chat(data:ChatRequest,request:Request):
     graph = request.app.state.graph
 
     #构建LangGraph配置
-    config = {
+    base_config = {
         "configurable":{
             "thread_id":data.thread_id,
             "user_id":data.user_id,
@@ -30,6 +30,24 @@ async def chat(data:ChatRequest,request:Request):
     }
     #生成SSE数据流的异步生成器函数
     async def event_generator():
+        #每个Http请求创建独立的Handler
+        #Handle要在生成器里面创建，因为StreamingResponse返回时，生成器还没有真正执行。
+        #放在生成器内部，可以确保Handler的创建和Graph的执行处于同一个请求执行的生命周期
+        langfuse_handler = create_langfuse_handler()
+        #构建请求级执行配置
+        config = {
+            **base_config,
+            "run_name":"finagent-chat",                     #这条根trace的展示名称
+            "metadata":{
+                "langfuse_user_id":str(data.user_id),       #映射到Langfuse Trace的user_id
+                "langfuse_session_id":str(data.thread_id),  #映射到Langfuse Trace的session_id 刚好对应thread_id
+                "langfuse_tags":["finagent","chat"]         #映射为trace的标签，请求分类
+            }
+        }
+        #langfuse未启用时，不注入callbacks
+        if langfuse_handler is not None:
+            config["callbacks"] = [langfuse_handler]
+
         #遍历LangGraph流式输出的消息
         async for message,metadata in graph.astream(
             inputs,
@@ -50,7 +68,7 @@ async def chat(data:ChatRequest,request:Request):
                 yield f"data:{json.dumps(event_data,ensure_ascii=False)}\n\n"
         #检查图是否发生人工审批中断
         #1.获取当前图状态
-        snapshot = await graph.aget_state(config,subgraphs=True)
+        snapshot = await graph.aget_state(base_config,subgraphs=True)
         #2.判断是否发生interrupt中断
         has_interrupt = any(
             task.interrupts
@@ -96,14 +114,14 @@ async def approval(data:ApprovalRequest,request:Request):
     graph = request.app.state.graph
 
     #构建配置，必须使用原来的tgread_id
-    config = {
+    base_config = {
         "configurable":{
             "thread_id":data.thread_id,
             "user_id":data.user_id,
         }
     }
     #检查当前线程是否确实处于中断状态
-    snapshot = await graph.aget_state(config)
+    snapshot = await graph.aget_state(base_config)
     has_interrupt = any(
         task.interrupts
         for task in snapshot.tasks
@@ -118,7 +136,22 @@ async def approval(data:ApprovalRequest,request:Request):
     command = Command(resume=data.decision)
 
     async def event_generator():
+        #1.每个Http请求创建独立的Handler
+        langfuse_handler = create_langfuse_handler()
 
+        #2.构建请求级配置
+        config = {
+            **base_config,
+            "run_name": "finagent-approval",  # 这条根trace的展示名称
+            "metadata": {
+                "langfuse_user_id": str(data.user_id),  # 映射到Langfuse Trace的user_id
+                "langfuse_session_id": str(data.thread_id),  # 映射到Langfuse Trace的session_id 刚好对应thread_id
+                "langfuse_tags": ["finagent", "approval"]  # 映射为trace的标签，请求分类
+            }
+        }
+        # langfuse未启用时，不注入callbacks
+        if langfuse_handler is not None:
+            config["callbacks"] = [langfuse_handler]
         # 恢复图并继续流式输出
         async for message, metadata in graph.astream(
                 command,
