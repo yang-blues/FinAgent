@@ -12,7 +12,6 @@ FinAgent 不是「一个大模型 + 一堆提示词」的对话 Demo，而是一
 
 - [项目背景与设计目标](#项目背景与设计目标)
 - [核心能力](#核心能力)
-- [整体架构](#整体架构)
 - [核心设计](#核心设计)
 - [典型业务流程](#典型业务流程)
 - [项目目录结构](#项目目录结构)
@@ -21,20 +20,21 @@ FinAgent 不是「一个大模型 + 一堆提示词」的对话 Demo，而是一
 - [测试与验证](#测试与验证)
 - [后续规划](#后续规划)
 - [免责声明](#免责声明)
+
 ---
 
 ## 项目背景与设计目标
 
 金融业务里的用户请求跨度很大：查一条基金合同条款、看一眼当前持仓、下一笔买单，三件事对系统的要求完全不同。把它们塞进同一个 Agent 的同一个 system prompt 里，会出现几类绕不过去的问题：
 
-| 问题 | 单 Agent 的困境 | FinAgent 的取向 |
-| --- | --- | --- |
-| **职责边界** | 「查费率要保留原文引用」和「下单前必须确认三要素」规则互相打架，提示词越写越长 | 按业务边界拆成主助理与三个子助理，各自只拿自己该有的工具 |
-| **流程控制** | 模型可能「忘记」合规、跳过审批，也可能被提示词注入绕过 | 合规做成图里的**强制节点**，由条件边触发，模型没有选择权 |
-| **身份与权限** | 让模型生成 `user_id`，猜错或串号就等于操作他人账户 | 身份从 `configurable` 注入，工具签名里根本不暴露这个参数 |
-| **风险与幂等** | 模型重试一次就是重复下单；「请勿重复提交」只是话术 | 强制幂等键 + 数据库唯一索引 + 一次性合规票据 |
-| **可恢复性** | 审批要等人，进程不能一直挂着 | Checkpoint 持久化 + `interrupt()` / `Command(resume)` |
-| **可观测性** | 出问题时只能翻聊天记录 | 请求、工作流、LLM、工具逐层打点，可回溯、可评测 |
+| 问题           | 单 Agent 的困境                                                                | FinAgent 的取向                                          |
+| -------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------- |
+| **职责边界**   | 「查费率要保留原文引用」和「下单前必须确认三要素」规则互相打架，提示词越写越长 | 按业务边界拆成主助理与三个子助理，各自只拿自己该有的工具 |
+| **流程控制**   | 模型可能「忘记」合规、跳过审批，也可能被提示词注入绕过                         | 合规做成图里的**强制节点**，由条件边触发，模型没有选择权 |
+| **身份与权限** | 让模型生成 `user_id`，猜错或串号就等于操作他人账户                             | 身份从 `configurable` 注入，工具签名里根本不暴露这个参数 |
+| **风险与幂等** | 模型重试一次就是重复下单；「请勿重复提交」只是话术                             | 强制幂等键 + 数据库唯一索引 + 一次性合规票据             |
+| **可恢复性**   | 审批要等人，进程不能一直挂着                                                   | Checkpoint 持久化 + `interrupt()` / `Command(resume)`    |
+| **可观测性**   | 出问题时只能翻聊天记录                                                         | 请求、工作流、LLM、工具逐层打点，可回溯、可评测          |
 
 因此本项目的目标不是「让 Agent 更聪明」，而是把**职责分离、策略与执行分离、风险分级、有限重试、失败隔离、人工介入、状态隔离、可恢复执行**这些工程约束，落到具体的节点、条件边、注册表和 SQL 上。
 
@@ -55,90 +55,6 @@ FinAgent 不是「一个大模型 + 一堆提示词」的对话 Demo，而是一
 
 ---
 
-## 整体架构
-
-```mermaid
-flowchart TB
-    U["用户<br/>message / thread_id / user_id"]
-
-    subgraph API["接口层 · FastAPI"]
-        CHAT["/chat<br/>SSE 流式输出"]
-        APPR["/approval<br/>审批恢复"]
-    end
-
-    subgraph G["工作流层 · LangGraph"]
-        PRE["fetch_user_profile<br/>每轮重查用户画像"]
-        MEM["compress_memory<br/>历史对话摘要"]
-        PA["primary_assistant<br/>主助理：意图理解 + 结构化委派"]
-        WR["wrapper<br/>父图与子图状态翻译"]
-        RS["research 子图<br/>条款 / 研报问答"]
-        MK["market 子图<br/>行情 / 持仓 / 账户"]
-        TR["trade 子图<br/>下单 / 撤单 / 调仓"]
-        COMP["compliance_check<br/>规则引擎 + 法规取证"]
-        HITL["approval_node<br/>interrupt 人工审批"]
-    end
-
-    subgraph T["工具层 · 策略与执行"]
-        REG["ToolPolicyRegistry<br/>SAFE / SENSITIVE 分级"]
-        INT["ToolInterceptor<br/>超时 / 有限重试 / 退避 / 异常转换"]
-        NODE["ToolNode<br/>并发执行"]
-        SAFE["SAFE 只读工具"]
-        SENS["SENSITIVE 写工具<br/>幂等键 + 票据核销"]
-    end
-
-    subgraph K["知识与数据层"]
-        RAG["自适应 RAG 子图<br/>检索 / 评级 / 改写 / 联网兜底"]
-        HY["混合检索器<br/>dense + BM25 → RRF → MMR"]
-        MV[("Milvus<br/>投研库 / 合规库")]
-        MCP["stock-mcp<br/>公开行情接口"]
-        DB[("PostgreSQL<br/>业务库 / 票据 / Checkpoint")]
-        WEB["联网搜索兜底"]
-    end
-
-    subgraph O["可观测性"]
-        LF["Langfuse<br/>进程级 Client + 请求级 Handler"]
-    end
-
-    U --> CHAT
-    U --> APPR
-    CHAT --> PRE --> MEM --> PA
-    PA -->|"结构化委派"| WR
-    WR <--> RS
-    WR <--> MK
-    WR <--> TR
-    RS --> RAG --> HY --> MV
-    RAG -.->|"无合格文档 / 时效问题"| WEB
-    MK --> MCP
-    TR --> COMP
-    COMP -->|"pass：签发一次性票据"| HITL
-    COMP -->|"block / 证据不足"| TR
-    HITL -->|"decision = yes"| SENS
-    APPR -.->|"Command(resume)"| HITL
-    RS --> NODE
-    MK --> NODE
-    TR --> NODE
-    NODE --> INT
-    INT -.->|"按工具名查策略"| REG
-    INT --> SAFE
-    INT --> SENS
-    SAFE --> DB
-    SENS -->|"原子核销票据"| DB
-    CHAT -.->|"event:approval / event:done"| U
-    APPR -.->|"event:approval / event:done"| U
-    CHAT -.-> LF
-    APPR -.-> LF
-```
-
-**读图要点**：
-
-- 控制流是**星形**的：只有主助理能委派，子助理只能通过 `CompleteOrEscalate` 交还，禁止子助理之间横向跳转。
-- 父图与子图之间有一层显式 `wrapper`，负责把共享消息总线翻译成子图私有状态。
-- 工具层不与业务工具耦合：策略在注册表里，可靠性在拦截器里，业务工具只实现自己的逻辑。
-- 数据层同时承担三种职责：业务读写、合规票据状态机、LangGraph Checkpoint。
-- 可观测性是**旁路**：Langfuse 未启用或失败时，图上不会注入任何 callback，业务照常运行。
-
----
-
 ## 核心设计
 
 ### 5.1 多 Agent 职责划分与协作
@@ -149,12 +65,12 @@ flowchart TB
 
 **实现**：`graph_fin/agent_assistant.py` 定义四个助理；`graph_fin/base_data_model.py` 用 Pydantic 模型定义 `ToResearchAssistant` / `ToMarketAssistant` / `ToTradeAssistant` / `CompleteOrEscalate`。`route_primary_assistant` 读取 `tool_calls[0]["name"]` 做**确定性路由**，不解析模型说了什么。
 
-| 助理 | 职责 | 可用工具 |
-| --- | --- | --- |
+| 助理                       | 职责                                     | 可用工具                                    |
+| -------------------------- | ---------------------------------------- | ------------------------------------------- |
 | 主助理 `primary_assistant` | 意图理解、寒暄、简单条款查询、结构化委派 | `lookup_fund_knowledge`、`get_product_info` |
-| 投研 `research` | 产品条款、费率、合同、研报问答 | `lookup_fund_knowledge` + 交还 |
-| 行情 `market` | 实时行情、持仓、账户、历史订单 | MCP 行情工具 + 只读本地工具 + 交还 |
-| 交易 `trade` | 下单 / 撤单 / 调仓 | 只读核对工具 + 写工具 + 合规 + 审批 |
+| 投研 `research`            | 产品条款、费率、合同、研报问答           | `lookup_fund_knowledge` + 交还              |
+| 行情 `market`              | 实时行情、持仓、账户、历史订单           | MCP 行情工具 + 只读本地工具 + 交还          |
+| 交易 `trade`               | 下单 / 撤单 / 调仓                       | 只读核对工具 + 写工具 + 合规 + 审批         |
 
 主助理另外绑定了三个结构化委派工具（`ToResearchAssistant` / `ToMarketAssistant` / `ToTradeAssistant`），它们不执行业务，只用于表达「把任务交给谁」。
 
@@ -203,15 +119,15 @@ flowchart TB
 
 **实现**（`tools/runtime/interceptor.py`，同步与异步两路）：
 
-| 机制 | 行为 |
-| --- | --- |
-| 重试白名单 | 仅 `TimeoutError` / `ConnectionError` 触发重试，其余异常立即结束 |
-| 指数退避 | `cap = min(0.5 × 2^(attempt-1), 4.0)`，再取 `uniform(0, cap)` 抖动，避免并发重试同步撞车 |
-| 超时 | 异步路径用 `asyncio.wait_for` 按策略超时；同步路径当前无超时保护 |
+| 机制       | 行为                                                                                                                 |
+| ---------- | -------------------------------------------------------------------------------------------------------------------- |
+| 重试白名单 | 仅 `TimeoutError` / `ConnectionError` 触发重试，其余异常立即结束                                                     |
+| 指数退避   | `cap = min(0.5 × 2^(attempt-1), 4.0)`，再取 `uniform(0, cap)` 抖动，避免并发重试同步撞车                             |
+| 超时       | 异步路径用 `asyncio.wait_for` 按策略超时；同步路径当前无超时保护                                                     |
 | 控制流保护 | `GraphBubbleUp`（含人工审批中断）原样上抛，绝不转成工具消息；`asyncio.CancelledError` 同样穿透，`finally` 仍记录耗时 |
-| 异常转换 | 其余异常与重试耗尽，转成 `status="error"` 的 `ToolMessage`，保留 `tool_call_id` 与 `name` |
-| 失败隔离 | 单个工具的错误回执只对应该工具自己，不影响同批次其他并发工具 |
-| 耗时记录 | `finally` 中无论成功、失败、取消都记录 `duration_ms` |
+| 异常转换   | 其余异常与重试耗尽，转成 `status="error"` 的 `ToolMessage`，保留 `tool_call_id` 与 `name`                            |
+| 失败隔离   | 单个工具的错误回执只对应该工具自己，不影响同批次其他并发工具                                                         |
+| 耗时记录   | `finally` 中无论成功、失败、取消都记录 `duration_ms`                                                                 |
 
 异常转换下沉到拦截器后，`ToolNode` 侧显式设置 `handle_tool_errors=False`。这一点很关键：若由 `ToolNode` 内层兜底转换，拦截器看到的就是「正常返回」，重试会完全失效。
 
@@ -226,7 +142,9 @@ flowchart TB
 **实现**：
 
 1. **路由层强制**（`graph_fin/route_fin.py`）：`route_after_trade_assistant` 检测到写工具调用，无条件跳转到 `compliance_check` 节点。模型连「要不要合规」这个选择都没有。
+
 2. **规则引擎 + 取证**（`graph_fin/compliance.py`）：`evaluate_rules` 是纯代码判定，产出 `pass` / `block` / `insufficient_evidence` 三态——风险等级匹配、起购金额、可用资金、单日限额、集中度提示。合规常量集中在 `tools/fin_schema.py`。随后从**合规法规库**检索证据，检索失败一律按「证据不足」拒绝（fail-closed）。LLM 只负责把结构化判定改写成给用户看的两三句话，失败就退回模板文本，不参与判定。
+
 3. **票据 + 人工审批**（`graph_fin/ticket.py`、`build_child_graph.py`）：只有 `pass` 才签发一张 `status='issued'` 的票据并进入 `approval_node`。票据落 PostgreSQL，按 `thread_id` 归属、有效期 300 秒，签发前会吊销该会话未核销的旧票。审批用 `interrupt()` 挂起，`yes` 才放行到写工具，`no` 补一条拒绝回执退回交易助理。
 
 4. **函数级兜底**（`tools/fin_tools.py`）：每个写工具第一行调用 `consume_ticket`，一条 `UPDATE ... RETURNING` 同时完成「校验」与「作废」，并核对动作、标的、金额三要素。没有票、票过期、参数对不上，直接拒绝下单并写审计。这是唯一绕不过去的层级——即使路由写错、即使人误批了，也下不了单。
@@ -260,9 +178,9 @@ flowchart TB
 
 `search/hybrid_retriever.py` 走原生 pymilvus：dense（HNSW / IP）与 BM25 双路召回 → 加权 RRF 融合 → 可选 MMR 重排 → 阈值过滤 → 按 pk 一次性回查正文，避免大文本在节点间传递。`search/retriever_config.py` 提供两套预设：
 
-| 预设 | 集合 | 特点 |
-| --- | --- | --- |
-| 投研库 `RESEARCH_PRESET` | `fund_research_v2` | BM25 权重 2.0，启用 MMR，覆盖散落在多份文档里的相关段落 |
+| 预设                       | 集合                    | 特点                                                                       |
+| -------------------------- | ----------------------- | -------------------------------------------------------------------------- |
+| 投研库 `RESEARCH_PRESET`   | `fund_research_v2`      | BM25 权重 2.0，启用 MMR，覆盖散落在多份文档里的相关段落                    |
 | 合规库 `COMPLIANCE_PRESET` | `finance_compliance_v2` | BM25 权重 10.0，关闭 MMR（法条要精确定位唯一一条），并强制过滤「现行有效」 |
 
 合规证据检索失败会按「证据不足」拒绝，不会让模型自由发挥。
@@ -419,16 +337,16 @@ FinAgent/
 
 技术栈只是运行环境说明，不是项目重点。以下为仓库中实际使用的组件：
 
-| 层次 | 组件 |
-| --- | --- |
-| 语言 / Web | Python 3.11、FastAPI、Uvicorn、SSE（`StreamingResponse`） |
-| Agent 编排 | LangGraph 1.x（StateGraph、条件边、子图、`interrupt` / `Command`）、LangChain 1.x |
-| 模型 | OpenAI 兼容接口（对话模型 `qwen3.8-max-0902`、embedding `qwen3.7-text-embedding-flash`） |
-| 业务数据 | PostgreSQL + SQLAlchemy 2.x 异步会话；Checkpointer 使用 `AsyncPostgresSaver` |
-| 向量检索 | Milvus（`dense` HNSW/IP + `sparse` BM25）、pymilvus |
-| 工具接入 | MCP（`langchain-mcp-adapters`）、联网检索 |
-| 可观测性 | Langfuse（LangChain CallbackHandler）、loguru |
-| 测试 | `unittest`（含 `IsolatedAsyncioTestCase`）、`httpx` / `requests` 端到端脚本 |
+| 层次       | 组件                                                                                     |
+| ---------- | ---------------------------------------------------------------------------------------- |
+| 语言 / Web | Python 3.11、FastAPI、Uvicorn、SSE（`StreamingResponse`）                                |
+| Agent 编排 | LangGraph 1.x（StateGraph、条件边、子图、`interrupt` / `Command`）、LangChain 1.x        |
+| 模型       | OpenAI 兼容接口（对话模型 `qwen3.8-max-0902`、embedding `qwen3.7-text-embedding-flash`） |
+| 业务数据   | PostgreSQL + SQLAlchemy 2.x 异步会话；Checkpointer 使用 `AsyncPostgresSaver`             |
+| 向量检索   | Milvus（`dense` HNSW/IP + `sparse` BM25）、pymilvus                                      |
+| 工具接入   | MCP（`langchain-mcp-adapters`）、联网检索                                                |
+| 可观测性   | Langfuse（LangChain CallbackHandler）、loguru                                            |
+| 测试       | `unittest`（含 `IsolatedAsyncioTestCase`）、`httpx` / `requests` 端到端脚本              |
 
 ---
 
@@ -481,12 +399,12 @@ LANGFUSE_BASE_URL=https://<your-langfuse-host>
 
 ### 3. 准备外部服务
 
-| 服务 | 用途 | 启动方式 |
-| --- | --- | --- |
-| PostgreSQL | 业务库、合规票据、LangGraph Checkpoint | 自行启动，库名与上面两个连接串一致 |
-| Milvus | 投研库 / 合规库向量检索 | 自行启动，默认 `127.0.0.1:19530` |
-| `stock-mcp` | A 股实时行情、指数 | `cd stock-mcp && python server.py`，默认 `127.0.0.1:8001/mcp` |
-| 模型服务 / Langfuse / Tavily | LLM、embedding、观测、联网兜底 | 按各自服务配置；均可缺失或降级 |
+| 服务                         | 用途                                   | 启动方式                                                      |
+| ---------------------------- | -------------------------------------- | ------------------------------------------------------------- |
+| PostgreSQL                   | 业务库、合规票据、LangGraph Checkpoint | 自行启动，库名与上面两个连接串一致                            |
+| Milvus                       | 投研库 / 合规库向量检索                | 自行启动，默认 `127.0.0.1:19530`                              |
+| `stock-mcp`                  | A 股实时行情、指数                     | `cd stock-mcp && python server.py`，默认 `127.0.0.1:8001/mcp` |
+| 模型服务 / Langfuse / Tavily | LLM、embedding、观测、联网兜底         | 按各自服务配置；均可缺失或降级                                |
 
 ### 4. 初始化业务库
 
